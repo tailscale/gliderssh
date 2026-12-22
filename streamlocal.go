@@ -86,9 +86,9 @@ type remoteUnixForwardChannelData struct {
 	Reserved   string
 }
 
-// forwardKey identifies a forwarded Unix socket scoped to a specific
-// SSH session, preventing cross-session collisions and ensuring that
-// one session cannot cancel another session's forward.
+// forwardKey identifies a forwarded socket (TCP or Unix) scoped to a specific
+// SSH session, preventing cross-session collisions and ensuring that one
+// session cannot cancel another session's forward.
 type forwardKey struct {
 	sessionID string
 	addr      string

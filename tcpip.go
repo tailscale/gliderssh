@@ -80,16 +80,17 @@ type remoteForwardChannelData struct {
 
 // ForwardedTCPHandler can be enabled by creating a ForwardedTCPHandler and
 // adding the HandleSSHRequest callback to the server's RequestHandlers under
-// tcpip-forward and cancel-tcpip-forward.
+// tcpip-forward and cancel-tcpip-forward. Forwards are scoped to the SSH
+// session that requested them, so the handler may be shared across connections.
 type ForwardedTCPHandler struct {
-	forwards map[string]net.Listener
+	forwards map[forwardKey]net.Listener
 	sync.Mutex
 }
 
 func (h *ForwardedTCPHandler) HandleSSHRequest(ctx Context, srv *Server, req *gossh.Request) (bool, []byte) {
 	h.Lock()
 	if h.forwards == nil {
-		h.forwards = make(map[string]net.Listener)
+		h.forwards = make(map[forwardKey]net.Listener)
 	}
 	h.Unlock()
 	conn := ctx.Value(ContextKeyConn).(*gossh.ServerConn)
@@ -104,30 +105,44 @@ func (h *ForwardedTCPHandler) HandleSSHRequest(ctx Context, srv *Server, req *go
 			return false, []byte("port forwarding is disabled")
 		}
 		addr := net.JoinHostPort(reqPayload.BindAddr, strconv.Itoa(int(reqPayload.BindPort)))
+		key := forwardKey{sessionID: ctx.SessionID(), addr: addr}
+		h.Lock()
+		// Ignore duplicates like OpenSSH so ExitOnForwardFailure clients stay connected
+		// Port 0 requests always bind a unique port
+		if reqPayload.BindPort != 0 {
+			if _, ok := h.forwards[key]; ok {
+				h.Unlock()
+				return true, nil
+			}
+		}
+		h.Unlock()
+
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			// TODO: log listen failure
 			return false, []byte{}
 		}
 
-		// If the bind port was port 0, we need to use the actual port in the
-		// listener map.
-		_, destPortStr, _ := net.SplitHostPort(ln.Addr().String())
-		destPort, _ := strconv.Atoi(destPortStr)
+		destPort := int(reqPayload.BindPort)
 		if reqPayload.BindPort == 0 {
-			addr = net.JoinHostPort(reqPayload.BindAddr, strconv.Itoa(destPort))
+			// re-key by the actual port
+			_, destPortStr, _ := net.SplitHostPort(ln.Addr().String())
+			destPort, _ = strconv.Atoi(destPortStr)
+			key.addr = net.JoinHostPort(reqPayload.BindAddr, strconv.Itoa(destPort))
 		}
+
 		h.Lock()
-		h.forwards[addr] = ln
+		if _, ok := h.forwards[key]; ok {
+			// lost a race with a concurrent request
+			h.Unlock()
+			_ = ln.Close()
+			return true, nil
+		}
+		h.forwards[key] = ln
 		h.Unlock()
 		go func() {
 			<-ctx.Done()
-			h.Lock()
-			ln, ok := h.forwards[addr]
-			h.Unlock()
-			if ok {
-				ln.Close()
-			}
+			_ = ln.Close()
 		}()
 		go func() {
 			for {
@@ -157,7 +172,9 @@ func (h *ForwardedTCPHandler) HandleSSHRequest(ctx Context, srv *Server, req *go
 				}()
 			}
 			h.Lock()
-			delete(h.forwards, addr)
+			if h.forwards[key] == ln {
+				delete(h.forwards, key)
+			}
 			h.Unlock()
 		}()
 		return true, gossh.Marshal(&remoteForwardSuccess{uint32(destPort)})
@@ -168,12 +185,18 @@ func (h *ForwardedTCPHandler) HandleSSHRequest(ctx Context, srv *Server, req *go
 			// TODO: log parse failure
 			return false, []byte{}
 		}
-		addr := net.JoinHostPort(reqPayload.BindAddr, strconv.Itoa(int(reqPayload.BindPort)))
+		key := forwardKey{
+			sessionID: ctx.SessionID(),
+			addr:      net.JoinHostPort(reqPayload.BindAddr, strconv.Itoa(int(reqPayload.BindPort))),
+		}
 		h.Lock()
-		ln, ok := h.forwards[addr]
+		ln, ok := h.forwards[key]
+		if ok {
+			delete(h.forwards, key)
+		}
 		h.Unlock()
 		if ok {
-			ln.Close()
+			_ = ln.Close()
 		}
 		return true, nil
 	default:
