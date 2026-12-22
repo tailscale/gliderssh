@@ -402,3 +402,146 @@ func TestHalfCloseReadNoOpPreservesConnection(t *testing.T) {
 		t.Fatal("timed out waiting for data")
 	}
 }
+
+// newSharedForwardClients returns two clients and the ForwardedTCPHandler shared
+// by the one Server serving them.
+func newSharedForwardClients(t *testing.T) (*gossh.Client, *gossh.Client, *ForwardedTCPHandler) {
+	t.Helper()
+
+	l := newLocalTCPListener()
+	t.Cleanup(func() { l.Close() })
+
+	forwardHandler := &ForwardedTCPHandler{}
+	srv := &Server{
+		Handler: func(s Session) {},
+		ReversePortForwardingCallback: func(ctx Context, bindHost string, bindPort uint32) bool {
+			return true
+		},
+		RequestHandlers: map[string]RequestHandler{
+			"tcpip-forward":        forwardHandler.HandleSSHRequest,
+			"cancel-tcpip-forward": forwardHandler.HandleSSHRequest,
+		},
+	}
+	go srv.Serve(l) //nolint:errcheck
+
+	dial := func() *gossh.Client {
+		client, err := gossh.Dial("tcp", l.Addr().String(), &gossh.ClientConfig{
+			User:            "testuser",
+			Auth:            []gossh.AuthMethod{gossh.Password("testpass")},
+			HostKeyCallback: gossh.InsecureIgnoreHostKey(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return client
+	}
+
+	victim := dial()
+	t.Cleanup(func() { victim.Close() })
+	attacker := dial()
+	t.Cleanup(func() { attacker.Close() })
+	return victim, attacker, forwardHandler
+}
+
+func TestReverseTCPForwardingSharedHandler(t *testing.T) {
+	t.Parallel()
+
+	victim, attacker, _ := newSharedForwardClients(t)
+
+	ln, err := victim.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+
+	// Another session cannot cancel the forward
+	_, _, err = attacker.SendRequest("cancel-tcpip-forward", true, gossh.Marshal(&remoteForwardCancelRequest{
+		BindAddr: "127.0.0.1",
+		BindPort: uint32(port),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("forward was cancelled by another session: %v", err)
+	}
+	conn.Close()
+
+	// Another session cannot re-bind the same address
+	ok, _, err := attacker.SendRequest("tcpip-forward", true, gossh.Marshal(&remoteForwardRequest{
+		BindAddr: "127.0.0.1",
+		BindPort: uint32(port),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("another session re-bound the victim's forward")
+	}
+}
+
+func TestReverseTCPForwardingDuplicate(t *testing.T) {
+	t.Parallel()
+
+	victim, _, forwardHandler := newSharedForwardClients(t)
+
+	ok, _, err := victim.SendRequest("tcpip-forward", true, gossh.Marshal(&remoteForwardRequest{
+		BindAddr: "127.0.0.1",
+		BindPort: 0,
+	}))
+	if err != nil || !ok {
+		t.Fatalf("initial forward failed: ok=%v err=%v", ok, err)
+	}
+
+	// A duplicate on the same session is silently ignored
+	ok, _, err = victim.SendRequest("tcpip-forward", true, gossh.Marshal(&remoteForwardRequest{
+		BindAddr: "127.0.0.1",
+		BindPort: 0,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatal("duplicate forward was rejected")
+	}
+
+	// Two port 0 requests yield two live forwards
+	forwardHandler.Lock()
+	count := len(forwardHandler.forwards)
+	forwardHandler.Unlock()
+	if count != 2 {
+		t.Fatalf("expected 2 forwards, got %d", count)
+	}
+
+	// A duplicate of an explicit port is ignored and keeps the first
+	probe := newLocalTCPListener()
+	_, portStr, _ := net.SplitHostPort(probe.Addr().String())
+	probe.Close()
+	port, _ := strconv.Atoi(portStr)
+
+	first, _, err := victim.SendRequest("tcpip-forward", true, gossh.Marshal(&remoteForwardRequest{
+		BindAddr: "127.0.0.1",
+		BindPort: uint32(port),
+	}))
+	if err != nil || !first {
+		t.Fatalf("explicit port forward failed: ok=%v err=%v", first, err)
+	}
+	ok, _, err = victim.SendRequest("tcpip-forward", true, gossh.Marshal(&remoteForwardRequest{
+		BindAddr: "127.0.0.1",
+		BindPort: uint32(port),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatal("duplicate explicit port forward was rejected")
+	}
+	conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", portStr))
+	if err != nil {
+		t.Fatalf("original listener was closed: %v", err)
+	}
+	conn.Close()
+}
